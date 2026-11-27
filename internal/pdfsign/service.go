@@ -178,7 +178,7 @@ func (s *Service) sign(ctx context.Context, signer Identity, password string, ra
 		return nil, err
 	}
 	defer wipeKey(priv)
-	return signPDF(ctx, raw, priv, signer, s.now())
+	return signPDF(ctx, raw, priv, signer, s.now(), FormatInApp)
 }
 
 // VerifyFile verifies every signature in the owner's stored PDF fileID.

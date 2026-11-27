@@ -66,7 +66,7 @@ func testSigners(t testing.TB) (ana, budi signer, dir fakeKeys) {
 
 func mustSign(t testing.TB, raw []byte, s signer) []byte {
 	t.Helper()
-	out, err := signPDF(context.Background(), raw, s.priv, s.id, signTime)
+	out, err := signPDF(context.Background(), raw, s.priv, s.id, signTime, FormatInApp)
 	if err != nil {
 		t.Fatalf("sign: %v", err)
 	}
@@ -369,16 +369,21 @@ func TestVerifyUnsupportedFormat(t *testing.T) {
 	ana, _, dir := testSigners(t)
 	out := mustSign(t, simplePDF(), ana)
 	// Same length, so every offset stays valid.
-	for name, sub := range map[string]string{
-		"CMS":     "adbe.pkcs7.detached",
-		"unknown": "ETSI.CAdES.detached",
+	for name, tc := range map[string]struct {
+		sub  string
+		want error
+	}{
+		"unknown": {"ETSI.CAdES.detached", ErrUnsupportedFormat},
+		// Relabelled as CMS, the raw RSA signature is parsed as CMS and is
+		// not one.
+		"relabelled as CMS": {"adbe.pkcs7.detached", ErrMalformedSignature},
 	} {
 		from := "/SubFilter /" + subFilterInApp
-		to := "/SubFilter /" + sub
+		to := "/SubFilter /" + tc.sub
 		to += string(bytes.Repeat([]byte{' '}, len(from)-len(to)))
 		raw := bytes.Replace(out, []byte(from), []byte(to), 1)
 		rep, _ := problemOf(t, raw, dir)
-		if s := rep.Signatures[0]; s.Valid || !errors.Is(s.Problem, ErrUnsupportedFormat) {
+		if s := rep.Signatures[0]; s.Valid || !errors.Is(s.Problem, tc.want) {
 			t.Errorf("%s: %+v", name, s)
 		}
 	}
@@ -448,14 +453,14 @@ func TestSignRejects(t *testing.T) {
 		"encrypted":    {encryptedPDF(t, ""), ErrEncrypted},
 		"no startxref": {bytes.ReplaceAll(simplePDF(), []byte("startxref"), []byte("startxxxx")), ErrUnsupportedPDF},
 	} {
-		if _, err := signPDF(ctx, tc.raw, ana.priv, ana.id, signTime); !errors.Is(err, tc.want) {
+		if _, err := signPDF(ctx, tc.raw, ana.priv, ana.id, signTime, FormatInApp); !errors.Is(err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
 		}
 	}
-	if _, err := signPDF(ctx, simplePDF(), nil, ana.id, signTime); !errors.Is(err, errBadKey) {
+	if _, err := signPDF(ctx, simplePDF(), nil, ana.id, signTime, FormatInApp); !errors.Is(err, errBadKey) {
 		t.Errorf("nil key: %v", err)
 	}
-	if _, err := signPDF(ctx, simplePDF(), ana.priv, Identity{Username: "x"}, signTime); err == nil {
+	if _, err := signPDF(ctx, simplePDF(), ana.priv, Identity{Username: "x"}, signTime, FormatInApp); err == nil {
 		t.Error("empty signer ID accepted")
 	}
 
@@ -465,7 +470,7 @@ func TestSignRejects(t *testing.T) {
 	for range maxSignatures {
 		raw = mustSign(t, raw, s)
 	}
-	if _, err := signPDF(ctx, raw, s.priv, s.id, signTime); !errors.Is(err, ErrTooManySignatures) {
+	if _, err := signPDF(ctx, raw, s.priv, s.id, signTime, FormatInApp); !errors.Is(err, ErrTooManySignatures) {
 		t.Errorf("17th signature: %v", err)
 	}
 	dir := fakeKeys{pubs: map[bson.ObjectID]*rsa.PublicKey{s.id.UserID: &small.PublicKey}}
@@ -503,6 +508,7 @@ func FuzzVerifyPDF(f *testing.F) {
 	ana := signer{Identity{UserID: bson.NewObjectID(), Username: "ana"}, key}
 	dir := fakeKeys{pubs: map[bson.ObjectID]*rsa.PublicKey{ana.id.UserID: &key.PublicKey}}
 	signed := mustSign(f, simplePDF(), ana)
+	f.Add(mustSignCMS(f, simplePDF(), ana))
 	f.Add(signed)
 	f.Add(simplePDF())
 	f.Add(formPDF())
@@ -533,6 +539,19 @@ func TestWriteSamples(t *testing.T) {
 		samples[file+"-unsigned.pdf"] = raw
 		samples[file+"-signed.pdf"] = once
 		samples[file+"-signed-twice.pdf"] = mustSign(t, once, budi)
+		// CMS (Adobe-readable), at the real time so the certificate is valid
+		// when a reader checks it.
+		now := time.Now()
+		cms, err := signPDF(context.Background(), raw, ana.priv, ana.id, now, FormatCMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cms2, err := signPDF(context.Background(), cms, budi.priv, budi.id, now, FormatCMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		samples[file+"-cms-signed.pdf"] = cms
+		samples[file+"-cms-signed-twice.pdf"] = cms2
 	}
 	for name, b := range samples {
 		if err := os.WriteFile(filepath.Join(dirPath, name), b, 0o600); err != nil {
