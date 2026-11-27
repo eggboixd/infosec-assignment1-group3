@@ -1043,7 +1043,7 @@ the signing and verification logic is ours (`internal/pdfsign`). How the UI call
      overflow);
   2. the hole [a, b) is exactly this dictionary's `/Contents`: `<`, hex digits, `>`, equal to the parsed value,
      preceded by the `/Contents` key, in a dictionary that starts inside the signed bytes;
-  3. the format is ours (others: `ErrUnsupportedFormat`);
+  3. the format is ours, in-app or CMS (D52) (others: `ErrUnsupportedFormat`);
   4. the signer is known (`ErrUnknownSigner`) and the registered key's fingerprint matches (`ErrKeyMismatch`);
   5. the signature is k bytes followed only by zero padding (`ErrMalformedSignature`) and verifies over the two
      ranges (`ErrBadSignature`).
@@ -1109,6 +1109,63 @@ the signing and verification logic is ours (`internal/pdfsign`). How the UI call
 - **Trade-offs:** the limiter is in memory (like D29), so it resets on restart and isn't shared between replicas.
   Each signature stores a full new copy of the file.
 
+### D52. CMS `adbe.pkcs7.detached` with a self-signed certificate, the default for new signatures
+
+- **Decision:** `SignFile` writes `/Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached` signatures. `/Contents`
+  holds an RFC 5652 CMS SignedData that we build with `encoding/asn1` (`cms.go`):
+  - detached `id-data` content, with SHA-256 as the digest;
+  - one self-signed X.509 certificate (`cert.go`: CN = username, O = "SecureStore (self-signed)",
+    serialNumber = user ID, digitalSignature + contentCommitment, not a CA, fresh random serial, valid from an hour
+    before signing for 10 years);
+  - one SignerInfo. Its signed attributes are contentType, signingTime and messageDigest (= SHA-256 of the
+    `/ByteRange` bytes), DER-sorted. The SignerInfo's signature is **our `signDigest`** over SHA-256 of those
+    attributes encoded as a SET.
+
+  The certificate itself is signed through `rsaSigner` (D45), our `crypto.Signer`. The dictionary also carries the
+  signed identity entries of D49. The verifier accepts both formats (D50 steps 1–4 are shared). For CMS it then
+  requires all of the following, each checked with our own code:
+  - exactly one signer, detached id-data, SHA-256 and RSA;
+  - signed attributes with one contentType and one 32-byte messageDigest;
+  - the signer's certificate present, with only zero padding after the DER;
+  - the certificate holds the signer's **registered** key, names the same user, and is self-signed (`verifyDigest`);
+  - messageDigest equals the hash of the ranges;
+  - `verifyDigest` over the attributes succeeds.
+- **Alternatives:** keep only the in-app format (D49); `ETSI.CAdES.detached` (PAdES); a CMS library such as
+  `go.mozilla.org/pkcs7`; certificates issued by an in-app CA; `/SubFilter /adbe.x509.rsa_sha1`.
+- **Why:**
+  - *Readable everywhere:* `adbe.pkcs7.detached` is the format Adobe Reader, Foxit, pdfsig and pyHanko all check, so a
+    PDF downloaded from the app carries a signature other people can verify without our app. That is the point of a
+    signature embedded in the file. It is the default because nothing is lost: the app's own verdict still comes from
+    the registered key, exactly as for the in-app format.
+  - *Still our logic:* CMS is only a container. `encoding/asn1` encodes and decodes it (like PDF read/write); hashing
+    is SHA-256; every RSA signature (the CMS one and the certificate's) is `signDigest`, and every check is
+    `verifyDigest`. `x509.CreateCertificate` only encodes the certificate and calls our signer. It then re-checks the
+    result with `crypto/rsa`, but that is the library checking our output, not producing it. A CMS library would have
+    done the signing for us, so we didn't use one.
+  - *Signed attributes are required:* they put contentType under the signature and are what every reader expects.
+    The signature covers their SET encoding (tag 0x31) even though they are stored with an IMPLICIT [0] tag
+    (RFC 5652 §5.4). DER order matters because the signature covers those exact bytes.
+  - *Self-signed, not a CA:* the app isn't a certificate authority, and running one (issuing, protecting the CA key,
+    revocation) is outside the assignment (D42). A self-signed certificate made by the user's own key honestly says
+    "this key belongs to the person named here, by their own word". Trust still comes from the app's key directory and
+    the fingerprint users can compare out of band (D42, D49).
+  - *Certificate checks:* the certificate is outside the ByteRange (it sits in the hole), so it is checked separately.
+    It must contain the registered key and be self-signed by it, so the name a reader shows can't have been swapped in
+    by someone without the private key.
+  - *Not PAdES/CAdES:* `ETSI.CAdES.detached` additionally requires the ESS signing-certificate-v2 attribute and is
+    aimed at qualified signatures with trusted timestamps. That is more to build, with no benefit while the
+    certificate is self-signed. `adbe.x509.rsa_sha1` uses SHA-1 and is deprecated.
+- **Checked with other tools:** our CMS signatures pass `qpdf --check`. pdfsig reports "Signature is Valid." (SHA-256,
+  adbe.pkcs7.detached) and "Certificate issuer is unknown". pyHanko reports intact=True, valid=True and coverage
+  ENTIRE_FILE, with trusted=False. pdfcpu's validator (in tests only) reports the document not modified. Adobe Reader
+  is expected to show "the document has not been modified since this signature was applied" and "the signer's
+  identity is unknown" until the user trusts the certificate.
+- **Trade-offs:** a CMS signature is about 1.7 KiB instead of 384 bytes, in an 8 KiB placeholder. Third-party readers
+  show "identity unknown" (correct for a self-signed certificate); a user can choose to trust a certificate in Adobe
+  after comparing its key fingerprint with the app's. Each signature carries a new certificate with a new serial, so
+  Adobe treats each one as a separate identity to trust. Signing takes one extra RSA operation (the certificate),
+  about 23 ms.
+
 ---
 
 ## Known limitations (PDF signing)
@@ -1117,8 +1174,9 @@ the signing and verification logic is ours (`internal/pdfsign`). How the UI call
   no long-term validation (revocation data).
 - **No key rotation or revocation** (as for key pairs). A signature by a key that was later compromised still
   verifies. A user whose account is deleted becomes an unknown signer.
-- **Only our format is verified** until the bonus CMS format (D52) exists. Third-party viewers show our signatures
-  as an unknown type, and signatures made by other software are `ErrUnsupportedFormat`.
+- **Self-signed certificates only** (D52). Adobe, Foxit and pyHanko check the signature but call the signer's identity
+  unknown until a user chooses to trust the certificate. Signatures made by other software are verified structurally
+  but name no user of this app, so they are `ErrUnknownSigner` (or `ErrUnsupportedFormat` for other formats).
 - **`math/big` is not constant-time in d.** The input is blinded; the exponent is not (D46).
 - **Invisible signature on page 1 only**; no certification (DocMDP) signatures. A PDF with an XFA form may show its
   XFA form instead of our AcroForm field in Adobe.

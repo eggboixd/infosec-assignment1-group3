@@ -3,9 +3,10 @@
 For `feature/pdf-signing-ui` (handlers, templates, sign button, verify page). The reasons behind every choice are in
 [decisions.md](decisions.md), from D45. Keys come from [keypairs.md](keypairs.md).
 
-> **Status:** implemented and tested on `feature/pdf-sign-core`. Signatures use the app's own format
-> (`FormatInApp`), which this app verifies. The Adobe-readable `FormatCMS` is a planned bonus (D52); until it lands,
-> such signatures are reported with `ErrUnsupportedFormat`. Nothing in the API below changes when it does.
+> **Status:** implemented and tested on `feature/pdf-sign-core`. `SignFile` writes **CMS `adbe.pkcs7.detached`**
+> signatures (`FormatCMS`, D52), so a signed PDF downloaded from the app also shows as signed in Adobe Reader, Foxit
+> and other viewers. The verifier accepts both CMS and the app's original in-app format (`FormatInApp`, D49), even
+> mixed in one document.
 
 ## What it does
 
@@ -157,6 +158,9 @@ pdfSignSvc := pdfsign.NewService(filesSvc, keySvc)
    is the incremental-saving attack: the old signature still checks out, but the viewer shows the added content.
 6. **Trust only `Valid` and `KeyMatches`, never `SignerName` alone.** Show the fingerprint, so users can compare it
    with the signer's profile ("My keys") or a fingerprint sent over WhatsApp.
+   Tell users what to expect outside the app: Adobe Reader shows our signatures as intact ("not modified") but the
+   signer's identity as **unknown**, because the certificate is self-signed rather than issued by an authority.
+   That is correct, not an error. The app's verify page is where the registered key is checked.
 7. **Call `SignedAt` "claimed signing time".** It comes from the signer's clock; there is no trusted timestamp.
 8. **Verify page uploads:** read the multipart file and pass its reader to `VerifyUpload`. Don't save it, and don't
    render the uploaded PDF inline in our origin (downloads stay `Content-Disposition: attachment`). The global body
@@ -205,18 +209,32 @@ Signing appends one incremental update after the unchanged original (D48):
 N 0 obj   field + widget: /FT /Sig /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /F 132 /T (SecureStore Signature N-1)
           /V (N-1) 0 R /P <page 1>
           the AcroForm (/Fields + this field, /SigFlags 3) and page 1's /Annots (+ this widget), rewritten
-N-1 0 obj <</Type /Sig /Filter /SecureStore /SubFilter /SecureStore.rsa_sha256.v1
+N-1 0 obj <</Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached      (default, D52)
           /ByteRange [0 a b c]       signed bytes: [0, a) and [b, b+c); b+c = end of the file
-          /Contents <…1024 hex…>     the hole [a, b): 384-byte RSA-3072 signature, then zero padding
+          /Contents <…16384 hex…>    the hole [a, b): a CMS SignedData (~1.7 KiB), then zero padding
           /M (D:20261128093015Z)     claimed signing time (UTC)
           /Name <FEFF…>              username, UTF-16BE
           /SecureStore.Signer (…)    signer's user ID (24 hex digits)
           /SecureStore.KeyFP <…>     SHA-256 fingerprint of the signing key, as on "My keys"
           >>
 xref / xref stream, trailer with /Prev, startxref, %%EOF
-
-signature = RSASSA-PKCS1-v1_5(SHA-256(bytes [0,a) ‖ bytes [b,b+c)))   our own code, D45–D46
 ```
+
+The CMS in `/Contents` (RFC 5652, built with `encoding/asn1`; every signature is our own code, D45–D46):
+
+```text
+SignedData: digest SHA-256, detached id-data,
+  certificate: self-signed, CN = username, O = "SecureStore (self-signed)", serialNumber = user ID,
+               signed by our signer over SHA-256 of the certificate body
+  SignerInfo:  signed attributes { contentType = id-data, signingTime,
+                                   messageDigest = SHA-256(bytes [0,a) ‖ bytes [b,b+c)) }
+               signature = RSASSA-PKCS1-v1_5(SHA-256(DER SET of the signed attributes))
+```
+
+The original in-app format (`/Filter /SecureStore /SubFilter /SecureStore.rsa_sha256.v1`, D49) has the same
+dictionary entries, a 512-byte hole, and the raw signature
+`RSASSA-PKCS1-v1_5(SHA-256(bytes [0,a) ‖ bytes [b,b+c)))` in `/Contents`. It is still verified, but no longer
+written by `SignFile`.
 
 ## Checking with other tools (optional, Docker)
 
@@ -228,10 +246,34 @@ $env:PDFSIGN_SAMPLES_DIR = $dir; go test ./internal/pdfsign -run TestWriteSample
 docker run --rm -v "${dir}:/w" debian:stable-slim sh -c "apt-get update -qq && apt-get install -y -qq qpdf poppler-utils >/dev/null && for f in /w/*-signed*.pdf; do qpdf --check `$f; pdfsig `$f; done"
 ```
 
-`qpdf --check` should print "No syntax or stream encoding errors found". `pdfsig` lists each signature with its
-field name, signing time and signed ranges ending at the file size; it reports the type as "unknown" and "Not total
-document signed", and exits non-zero, because it can't read our in-app format (only CMS, the bonus), not because of a
-coverage problem.
+The samples are `*-cms-signed*.pdf` (the default format) and `*-signed*.pdf` (in-app). What to expect:
+
+- `qpdf --check`: "No syntax or stream encoding errors found" for all of them.
+- `pdfsig` on CMS samples: "Signature is Valid.", SHA-256, `adbe.pkcs7.detached`, the signer's name, and
+  "Certificate issuer is unknown" (self-signed). Give it an NSS database to avoid an `NSS_Init` warning:
+  `apt-get install libnss3-tools`, `mkdir -p /root/.pki/nssdb && certutil -N -d sql:/root/.pki/nssdb --empty-password`,
+  then `pdfsig -nssdir sql:/root/.pki/nssdb file.pdf`.
+- `pdfsig` on in-app samples: the type is "unknown" and "Not total document signed", and it exits non-zero, because
+  poppler only reads CMS. It is not a coverage problem: the ranges end at the file size.
+- pyHanko on CMS samples, "The signature is cryptographically sound" and "untrusted" (self-signed):
+
+  ```powershell
+  docker run --rm -v "${dir}:/w:ro" python:3.12-slim sh -c "pip install -q pyhanko pyhanko-cli && pyhanko sign validate --no-revocation-check --pretty-print /w/classic-xref-cms-signed.pdf"
+  ```
+
+### Opening a signed PDF in Adobe Reader
+
+Open the file and look at the signature panel (the pen icon, or the blue bar "At least one signature has
+problems"). Expected (from how Adobe treats self-signed certificates; the exact wording varies by version, so
+confirm it when you first try):
+
+- "Signature validity is UNKNOWN", "Document has not been modified since this signature was applied", and "Signer's
+  identity is unknown because it has not been included in your list of trusted certificates". Those are the correct
+  results for a self-signed certificate.
+- If anything is changed after signing (try editing and saving incrementally), Adobe reports the modification.
+- Optionally, to see a green check: Signature Properties → Show Signer's Certificate → Trust → Add to Trusted
+  Certificates. Do this only after comparing the certificate's public key fingerprint with the app's, because it
+  tells Adobe to trust whoever holds that key.
 
 Fuzzing (Linux/Docker recommended), with a short minimisation time so progress doesn't pause for a minute after
 every new input:
