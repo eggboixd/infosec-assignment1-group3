@@ -13,13 +13,27 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+// maxSampleLine is the longest line samplePagePDF accepts. At 12 pt
+// Helvetica it fits the 468 pt between the 72 pt margins of a Letter page,
+// even in capitals (about 0.67 em per glyph).
+const maxSampleLine = 56
+
+// pdfLiteral escapes text for a PDF literal string "( ... )". An unescaped
+// "(" or ")" changes where the string ends, so the operators after it are
+// read as text (PDF 32000-1 §7.3.4.2).
+var pdfLiteral = strings.NewReplacer(`\`, `\\`, `(`, `\(`, `)`, `\)`)
+
 // samplePagePDF is a one-page PDF with several lines of text explaining
 // what it is. Everything in it is synthetic.
-func samplePagePDF(lines ...string) []byte {
+func samplePagePDF(t *testing.T, lines ...string) []byte {
+	t.Helper()
 	var cs strings.Builder
-	cs.WriteString("BT /F1 16 Tf 72 740 Td 22 TL")
+	cs.WriteString("BT /F1 12 Tf 72 740 Td 18 TL")
 	for _, l := range lines {
-		fmt.Fprintf(&cs, " (%s) Tj T*", l)
+		if len(l) > maxSampleLine {
+			t.Fatalf("sample line is %d characters, over %d: %q", len(l), maxSampleLine, l)
+		}
+		fmt.Fprintf(&cs, " (%s) Tj T*", pdfLiteral.Replace(l))
 	}
 	cs.WriteString(" ET")
 	s := cs.String()
@@ -50,7 +64,7 @@ func replacePageText(t *testing.T, signed []byte, text string) []byte {
 	}
 	_, rootRef, _ := doc.catalog()
 	nr := doc.nextObjectNumber()
-	cs := fmt.Sprintf("BT /F1 16 Tf 72 740 Td (%s) Tj ET", text)
+	cs := fmt.Sprintf("BT /F1 12 Tf 72 740 Td (%s) Tj ET", pdfLiteral.Replace(text))
 	pageBody, err := objectBody(withEntry(page, "Contents", ref(nr, 0)))
 	if err != nil {
 		t.Fatal(err)
@@ -92,17 +106,19 @@ func TestWriteReaderSamples(t *testing.T) {
 		return out
 	}
 	base := func(title string) []byte {
-		return samplePagePDF(
-			"SecureStore - "+title,
-			"Synthetic sample content, no personal data.",
-			"Signed with throwaway test keys (CMS adbe.pkcs7.detached,",
-			"RSA-3072, SHA-256, self-signed certificate).",
-			"Expected in Adobe: not modified, signer identity unknown.",
+		return samplePagePDF(t,
+			"SecureStore sample: "+title,
+			"Synthetic content, no personal data.",
+			"Signed with throwaway test keys:",
+			"CMS adbe.pkcs7.detached, RSA-3072, SHA-256,",
+			"self-signed certificate.",
+			"Expected in a viewer: not modified since signing,",
+			"signer identity unknown (self-signed).",
 		)
 	}
 
-	one := sign(base("signed by Ana Sample"), ana)
-	two := sign(sign(base("signed by Ana Sample, then Budi Sample"), ana), budi)
+	one := sign(base("signed by Ana"), ana)
+	two := sign(sign(base("signed by Ana, then Budi"), ana), budi)
 	modified := replacePageText(t, sign(base("signed, then CHANGED"), ana), "This text was changed AFTER signing.")
 
 	samples := []struct {
