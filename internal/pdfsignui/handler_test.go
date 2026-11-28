@@ -1,0 +1,184 @@
+package pdfsignui
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/eggboixd/infosec-assignment1-group3/internal/auth"
+	"github.com/eggboixd/infosec-assignment1-group3/internal/files"
+	"github.com/eggboixd/infosec-assignment1-group3/internal/keypair"
+	"github.com/eggboixd/infosec-assignment1-group3/internal/pdfsign"
+	"github.com/eggboixd/infosec-assignment1-group3/internal/web"
+)
+
+var uiTestUser = &auth.User{ID: bson.NewObjectID(), Username: "alice"}
+var uiTestFileID = bson.NewObjectID()
+
+type fakeSigner struct {
+	signFn   func(context.Context, pdfsign.Identity, bson.ObjectID, string) (*files.FileRecord, error)
+	verifyFn func(context.Context, bson.ObjectID, bson.ObjectID) (*pdfsign.Report, error)
+	uploadFn func(context.Context, io.Reader) (*pdfsign.Report, error)
+}
+
+func (f fakeSigner) SignFile(ctx context.Context, who pdfsign.Identity, id bson.ObjectID, password string) (*files.FileRecord, error) {
+	return f.signFn(ctx, who, id, password)
+}
+
+func (f fakeSigner) VerifyFile(ctx context.Context, ownerID, id bson.ObjectID) (*pdfsign.Report, error) {
+	return f.verifyFn(ctx, ownerID, id)
+}
+
+func (f fakeSigner) VerifyUpload(ctx context.Context, r io.Reader) (*pdfsign.Report, error) {
+	return f.uploadFn(ctx, r)
+}
+
+func testEngine(t *testing.T, svc signer) *gin.Engine {
+	t.Helper()
+	engine, err := web.NewEngine(web.Options{
+		Mode:         gin.TestMode,
+		MaxBodyBytes: 2 << 20,
+		Features:     []web.RouteRegistrar{NewHandler(svc)},
+		RequireAuth:  func(c *gin.Context) { auth.SetCurrentUser(c, uiTestUser) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return engine
+}
+
+func perform(engine http.Handler, req *http.Request) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	return rec
+}
+
+func signedReport(status pdfsign.Status) *pdfsign.Report {
+	return &pdfsign.Report{
+		Status: status, FileSize: 2048, AppendedBytes: 17,
+		Signatures: []pdfsign.SignatureResult{{
+			Index: 0, Format: pdfsign.FormatInApp, SignerName: "alice",
+			Fingerprint: "1a2b 3c4d", KeyMatches: true, Valid: true,
+			SignedAt: time.Date(2026, 11, 28, 1, 2, 3, 0, time.UTC), CoversWholeFile: status == pdfsign.StatusValid,
+		}},
+	}
+}
+
+func TestSignFileUsesLoggedInIdentityAndRedirects(t *testing.T) {
+	var gotIdentity pdfsign.Identity
+	var gotID bson.ObjectID
+	var gotPassword string
+	engine := testEngine(t, fakeSigner{
+		signFn: func(_ context.Context, identity pdfsign.Identity, id bson.ObjectID, password string) (*files.FileRecord, error) {
+			gotIdentity, gotID, gotPassword = identity, id, password
+			return &files.FileRecord{ID: bson.NewObjectID()}, nil
+		},
+	})
+	form := url.Values{"password": {"correct horse battery"}}
+	req := httptest.NewRequest(http.MethodPost, "/files/"+uiTestFileID.Hex()+"/sign", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	res := perform(engine, req)
+
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/files?signed=1" {
+		t.Fatalf("sign response = %d, Location %q; want 303 to /files?signed=1", res.Code, res.Header().Get("Location"))
+	}
+	if gotIdentity.UserID != uiTestUser.ID || gotIdentity.Username != uiTestUser.Username || gotID != uiTestFileID || gotPassword != "correct horse battery" {
+		t.Fatalf("SignFile args = identity %+v, file %s, password %q", gotIdentity, gotID.Hex(), gotPassword)
+	}
+}
+
+func TestSignFileWrongPasswordIsGenericAndDoesNotEchoPassword(t *testing.T) {
+	const password = "not-the-right-password"
+	engine := testEngine(t, fakeSigner{
+		signFn: func(context.Context, pdfsign.Identity, bson.ObjectID, string) (*files.FileRecord, error) {
+			return nil, errors.Join(errors.New("unlock failed"), keypair.ErrUnlock)
+		},
+	})
+	form := url.Values{"password": {password}}
+	req := httptest.NewRequest(http.MethodPost, "/files/"+uiTestFileID.Hex()+"/sign", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	res := perform(engine, req)
+	if res.Code != http.StatusUnprocessableEntity || !strings.Contains(res.Body.String(), "Wrong password.") {
+		t.Fatalf("wrong password response = %d, %s", res.Code, res.Body.String())
+	}
+	if strings.Contains(res.Body.String(), password) {
+		t.Fatal("response echoed the submitted password")
+	}
+}
+
+func TestVerifyStoredFileShowsStatusAndFingerprint(t *testing.T) {
+	engine := testEngine(t, fakeSigner{
+		verifyFn: func(_ context.Context, ownerID, id bson.ObjectID) (*pdfsign.Report, error) {
+			if ownerID != uiTestUser.ID || id != uiTestFileID {
+				t.Fatalf("VerifyFile args = %s, %s", ownerID.Hex(), id.Hex())
+			}
+			return signedReport(pdfsign.StatusValid), nil
+		},
+	})
+	res := perform(engine, httptest.NewRequest(http.MethodGet, "/files/"+uiTestFileID.Hex()+"/verify", nil))
+	for _, want := range []string{"Signature valid", "Fingerprint (SHA-256)", "1a2b 3c4d", "Claimed signing time", "Registered key matches: yes"} {
+		if !strings.Contains(res.Body.String(), want) {
+			t.Errorf("verification page missing %q", want)
+		}
+	}
+	if res.Code != http.StatusOK {
+		t.Fatalf("verify response = %d", res.Code)
+	}
+}
+
+func TestModifiedReportUsesWarningStyle(t *testing.T) {
+	engine := testEngine(t, fakeSigner{
+		verifyFn: func(context.Context, bson.ObjectID, bson.ObjectID) (*pdfsign.Report, error) {
+			return signedReport(pdfsign.StatusModified), nil
+		},
+	})
+	res := perform(engine, httptest.NewRequest(http.MethodGet, "/files/"+uiTestFileID.Hex()+"/verify", nil))
+	body := res.Body.String()
+	if !strings.Contains(body, `class="pdf-verdict pdf-verdict--modified"`) || !strings.Contains(body, "Bytes added after the newest signature") {
+		t.Fatalf("modified report missing warning state: %s", body)
+	}
+	if strings.Contains(body, `pdf-verdict--valid`) {
+		t.Fatal("modified report used the valid/green style")
+	}
+}
+
+func TestVerifyUploadPassesPDFReaderWithoutStoringIt(t *testing.T) {
+	pdf := []byte("fake-pdf-content")
+	var got []byte
+	engine := testEngine(t, fakeSigner{
+		uploadFn: func(_ context.Context, r io.Reader) (*pdfsign.Report, error) {
+			var err error
+			got, err = io.ReadAll(r)
+			return signedReport(pdfsign.StatusUnsigned), err
+		},
+	})
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "sample.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(pdf); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/pdf/verify", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	res := perform(engine, req)
+	if res.Code != http.StatusOK || !bytes.Equal(got, pdf) || !strings.Contains(res.Body.String(), "Unsigned PDF") {
+		t.Fatalf("upload verification = %d, bytes %q, body %s", res.Code, got, res.Body.String())
+	}
+}

@@ -18,6 +18,8 @@ import (
 	"github.com/eggboixd/infosec-assignment1-group3/internal/crypto"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/files"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/keypair"
+	"github.com/eggboixd/infosec-assignment1-group3/internal/pdfsign"
+	"github.com/eggboixd/infosec-assignment1-group3/internal/pdfsignui"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/platform/minio"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/platform/mongodb"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/profile"
@@ -119,6 +121,7 @@ func run() error {
 	profileSvc := profile.NewService(profile.NewStore(db.Collection(mongodb.ProfilesCollection)), enc, nikBlindKey, benchStore)
 	filesSvc := files.NewService(files.NewStore(db.Collection(mongodb.FilesCollection)), objects, enc, benchStore)
 	applicationsSvc := applications.NewService(applications.NewStore(db.Collection(mongodb.ApplicationsCollection)), profileSvc, filesSvc, enc, applicationIndexKey)
+	pdfSignSvc := pdfsign.NewService(filesSvc, keySvc)
 
 	engine, err := web.NewEngine(web.Options{
 		Mode:         cfg.GinMode,
@@ -134,6 +137,7 @@ func run() error {
 			profile.NewHandler(profileSvc).WithKeys(keySvc),
 			keypair.NewHandler(keySvc),
 			files.NewHandler(filesSvc),
+			pdfsignui.NewHandler(pdfSignSvc),
 			benchmark.NewHandler(benchStore),
 		},
 	})

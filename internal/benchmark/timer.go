@@ -20,11 +20,18 @@ func Measure(ctx context.Context, alg crypto.Algorithm, op Operation, fn func(ct
 	start := time.Now()
 	n, err := fn(ctx)
 	total := time.Since(start)
+	cryptoDuration := clock.Elapsed()
+	// The outer and inner timers can have different clock granularity. The
+	// total operation necessarily includes its crypto work, so preserve that
+	// invariant if the platform timer rounded the outer interval downward.
+	if total < cryptoDuration {
+		total = cryptoDuration
+	}
 	return Record{
 		Algorithm:      alg,
 		Operation:      op,
 		Bytes:          n,
-		CryptoDuration: clock.Elapsed(),
+		CryptoDuration: cryptoDuration,
 		TotalDuration:  total,
 		CreatedAt:      start.UTC(),
 	}, err

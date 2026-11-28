@@ -29,7 +29,10 @@
 </section>
 
 <section class="card" aria-labelledby="checklist-title">
-  <h2 id="checklist-title">Application checklist</h2>
+  <div class="section-head">
+    <h2 id="checklist-title">Application checklist</h2>
+    <a class="btn btn--small" href="/pdf/verify">Verify an uploaded PDF</a>
+  </div>
   <ul class="checklist">
     {{range .Slots}}
     <li class="slot {{if .File}}slot--done{{else}}slot--missing{{end}}">
@@ -47,6 +50,15 @@
           <a href="/files/{{.ID.Hex}}/download?alg=des" data-gembi-download>DES</a>
           <a href="/files/{{.ID.Hex}}/download?alg=rc4" data-gembi-download>RC4</a>
         </div>
+        {{if .IsPDF}}
+        <a class="btn btn--small" href="/files/{{.ID.Hex}}/verify">Verify signatures</a>
+        <form method="post" action="/files/{{.ID.Hex}}/sign" class="pdf-sign-form">
+          <label>Password to sign
+            <input name="password" type="password" autocomplete="off" required maxlength="256">
+          </label>
+          <button type="submit" class="btn--primary btn--small">Sign PDF</button>
+        </form>
+        {{end}}
         <button type="button" class="btn--danger btn--small"
                 hx-delete="/files/{{.ID.Hex}}" hx-swap="none"
                 hx-confirm="Delete this file and all three encrypted copies?">Delete</button>
@@ -78,6 +90,7 @@
         <th scope="col" class="num">Size</th>
         <th scope="col">Uploaded</th>
         <th scope="col">Download as</th>
+        <th scope="col">PDF actions</th>
         <th scope="col"><span class="visually-hidden">Delete</span></th>
       </tr>
     </thead>
@@ -94,6 +107,17 @@
             <a href="/files/{{.ID.Hex}}/download?alg=des" data-gembi-download>DES</a>
             <a href="/files/{{.ID.Hex}}/download?alg=rc4" data-gembi-download>RC4</a>
           </div>
+        </td>
+        <td data-label="PDF actions">
+          {{if .IsPDF}}
+          <a class="btn btn--small" href="/files/{{.ID.Hex}}/verify">Verify</a>
+          <form method="post" action="/files/{{.ID.Hex}}/sign" class="pdf-sign-form">
+            <label>Password to sign
+              <input name="password" type="password" autocomplete="off" required maxlength="256">
+            </label>
+            <button type="submit" class="btn--primary btn--small">Sign PDF</button>
+          </form>
+          {{end}}
         </td>
         <td class="actions">
           <button type="button" class="btn--danger btn--small"

@@ -270,6 +270,7 @@ type FileView struct {
 	NameOK    bool
 	Kind      Kind
 	Slot      Slot
+	IsPDF     bool
 	Size      int64
 	CreatedAt time.Time
 }
