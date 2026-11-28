@@ -1182,3 +1182,171 @@ the signing and verification logic is ours (`internal/pdfsign`). How the UI call
   XFA form instead of our AcroForm field in Adobe.
 - **Encrypted PDFs are refused**, and so are PDFs whose cross-reference data we can't follow (`ErrUnsupportedPDF`).
   Re-saving the file ("Print → Save as PDF") usually fixes the latter.
+
+## Share requests (`feature/share-requests`)
+
+Assignment 2, part 1: a user can request to see another user's private data, and the owner decides. The share key
+itself (generating it, re-wrapping DEKs, RSA-OAEP to the requester, storing it) is `feature/share-keys`; the two meet
+at the `Granter` interface and `Service.Active` ([sharing.md](sharing.md)). Full design:
+[superpowers/specs/2026-11-28-share-requests-design.md](superpowers/specs/2026-11-28-share-requests-design.md).
+
+### D53. One request covers all of the owner's private data
+
+- **Decision:** a request names only the owner (by username). Approving it shares the applicant data and every
+  uploaded file. There is no per-field or per-file choice.
+- **Alternatives:** the requester picks fields and files; the owner picks what to include when approving.
+- **Why:** the brief asks for "the private data of other users (including the images and documents)", which is all of
+  it. One scope keeps the request record, the approve form and the share-key re-wrapping simple, and leaves no
+  "partly shared" state to get wrong.
+- **Trade-offs:** an owner who would share only their CV has to share everything or nothing.
+
+### D54. Expiry is decided by time on every read, not by a background job
+
+- **Decision:** every request has `expires_at`: `created_at + 7 days` while pending, `decided_at + 1/7/30 days`
+  (owner's choice) once approved. A pending or approved request with `now >= expires_at` is *effectively* expired
+  everywhere (`Request.EffectiveStatus`), whatever the stored status says. The stored status is updated to `expired`
+  lazily, when the pair gets a new request or a page lists it; for an approved request that also calls
+  `Granter.Destroy`. Records are never deleted.
+- **Alternatives:** a TTL index (deletes the record); a periodic sweeper goroutine; checking expiry only when shared
+  data is opened.
+- **Why:** access must end at the exact second, not when a job next runs (the TTL monitor runs about once a minute and
+  would also erase the history the report needs). Computing it on read needs no extra process and can't be forgotten:
+  `Active`, approve, reject, revoke and cancel all go through the same check.
+- **Trade-offs:** share material of an expired approval stays stored until the request is next touched. It's unusable
+  in that window, because `Active` refuses it, but it isn't deleted yet. If `Destroy` fails (it is logged and runs
+  detached from the request with a 10-second timeout), nothing retries it, and the unusable material stays stored.
+
+### D55. Compare-and-set transitions, and Grant before approve
+
+- **Decision:** every status change is one conditional `UpdateOne` on `_id`, the acting user's field (`owner_id` or
+  `requester_id`) and the expected status; user actions (approve, reject, revoke, cancel) also require
+  `expires_at > now`, while marking a lapsed request `expired` doesn't. Approve calls `Granter.Grant` first and
+  changes the status second. If that change loses a race **or fails**, the request is re-read, and the new material
+  is destroyed only if the re-read succeeds and shows the request isn't approved: a concurrent approve (a double
+  click) may have won, and a failed write may still have been applied. `Grant` is create-if-absent per request, so
+  the losing approve can't replace the winner's key. Revoke changes the status first, which cuts access, then
+  destroys, detached from the request's cancellation.
+- **Alternatives:** read-modify-write; a MongoDB transaction around the request and the share material; approve first
+  and grant second.
+- **Why:** two clicks, or an approve racing a cancel, can't both win, and an action on a request that just expired
+  fails cleanly. Granting first means a request shown as approved always has a share key; the opposite order would
+  leave "approved, but no key" whenever Grant fails. Transactions need a replica set, which our Compose stack doesn't
+  run. Material created by a losing approve is harmless, because `Active` gates every use of it.
+- **Trade-offs:** Grant's work is wasted when the approve loses a race. When the re-read fails, material may be left
+  on a request that isn't approved; `Active` refuses it, but it isn't deleted.
+
+### D56. At most one open request per pair, enforced by a partial unique index
+
+- **Decision:** the `share_requests` index `open_pair_unique` is unique on `{requester_id, owner_id}` for documents
+  whose status is `pending` or `approved`. Before inserting, `Send` marks the pair's lapsed-but-stored-open requests as
+  `expired`. A duplicate-key error is `ErrAlreadyOpen` (409). Rejected, cancelled, revoked and expired requests don't
+  block asking again.
+- **Alternatives:** check-then-insert in Go only; one document per pair that is reused.
+- **Why:** a Go check alone has a race (two sends at once). The index makes the database the referee, the same pattern
+  as D38 and D43. Keeping one document per request keeps the history.
+- **Trade-offs:** an approval that expired but hasn't been marked yet would block a new request if `Send` didn't mark
+  it first, so `Send` does one extra query per call.
+
+### D57. Requests are scoped to the acting user; usernames can be discovered
+
+- **Decision:** every lookup filters on the request ID **and** the acting user's side: owner for approve, reject and
+  revoke; requester for cancel and `Active`. An unknown ID, a malformed ID and someone else's request all return the
+  same 404. Sending to a username that doesn't exist says so ("No user with that username."). Sending is limited to 10
+  per requester per hour (in memory, like D29) and 20 open pending requests.
+- **Alternatives:** check ownership after loading (403 for someone else's request); a generic "if that user exists,
+  they'll see your request" message.
+- **Why:** a 403 would confirm that a request ID exists. The generic message wouldn't hide anything, because the
+  sender's own list shows each request with its recipient. So we name the error and bound probing with the rate limit
+  instead.
+- **Trade-offs:** a logged-in user can learn whether up to 10 usernames per hour exist. Usernames aren't private data
+  in this app (they're shown in the nav and to the people you share with).
+
+## Known limitations (share requests)
+
+- **No owner password on approve.** The share key is encrypted to the requester's *public* key and the DEKs are
+  unwrapped with the master key, so approving needs no private key of the owner's. If `feature/share-keys` needs one,
+  the approve form gains a password field and a rate limit.
+- **Files uploaded after approval** are shared only if `feature/share-keys` re-wraps them; that is its decision.
+- **The send rate limit is in memory** (resets on restart, not shared between replicas), as D29.
+
+## Share keys (`feature/share-keys`)
+
+Assignment 2, part 2: the requested user's share key, its delivery to the requester and how it is stored. How it works
+step by step: [sharekeys.md](sharekeys.md).
+
+### D58. A fresh share key per request re-wraps the owner's DEKs; the data isn't re-encrypted
+
+- **Decision:** `Grant` generates a 256-bit key K with `crypto/rand` for each approved request. For every profile
+  field and every file, in all three algorithms, it unwraps the DEK and MAC key with the master key and stores them
+  again wrapped under K (`crypto.WrapKey(K, …)`, AES-256-GCM). The ciphertext isn't touched.
+- **Alternatives:** decrypt everything and encrypt it again under K; share the owner's DEKs as they are (wrapped under
+  the master key); one long-lived share key per owner.
+- **Why:** re-wrapping is a few hundred bytes of work per item, while re-encrypting would copy every file, including
+  2 GiB videos. Sharing the master-wrapped keys would make K meaningless. A key per request means revoking one
+  requester destroys only their K, and two requesters never hold the same key.
+- **Trade-offs:** the server unwraps the owner's DEKs at approval, so it must be trusted at that moment. That was
+  already true: the server holds the master key that wraps every DEK (D2).
+
+### D59. RSA-OAEP-SHA256 to the requester's encryption key, with the request ID in the label
+
+- **Decision:** K is encrypted with RSA-OAEP, SHA-256, to the requester's `keypair.Encryption` public key, with the
+  label `securestore/share-key/v1:<request id>`. The owner copies the base64 ciphertext from the "Show encrypted key"
+  page into WhatsApp or email, next to the requester's key fingerprint. `key_check = HMAC-SHA256(K, request id)` is
+  stored so import can recognise the right K.
+- **Alternatives:** PKCS #1 v1.5 encryption; no label; checking K by trying to decrypt a field.
+- **Why:** OAEP is the padding RSA encryption should use today; v1.5 has padding-oracle attacks (Bleichenbacher).
+  The label binds the ciphertext to one request, so a key sent for one request can't be imported into another, even
+  by the same requester. The HMAC check works even when the owner had no data, and gives one clear "wrong key" error.
+- **Trade-offs:** the fingerprint check is manual. If both users skip it, a server that served a wrong public key
+  would go unnoticed (D42 trade-offs).
+
+### D60. Import once: K is stored only after the requester decrypts it
+
+- **Decision:** until import, the server holds K only as the RSA ciphertext. On import the requester pastes it and
+  types their password; the app unlocks their private key, decrypts K, checks `key_check`, and stores K under
+  AES-256-GCM with `DeriveKey(master, "share-key-import")`, the request ID as associated data. Later opens and
+  downloads need no password. Import attempts are limited to 10 per user per 15 minutes.
+- **Alternatives:** paste the key and password on every view and download; keep K in the session; store K under the
+  master key at grant time.
+- **Why:** asking for the password on every download would make a share of six files six password prompts. Sessions
+  hold no feature data in this app (D27). Storing K at grant time would make the WhatsApp step decoration; with
+  import, the data can't be opened until the requester proves they hold the private key. The associated data stops a
+  stored K being copied to another request.
+- **Trade-offs:** after import, K is protected by the master key, like every DEK. Someone with the master key and the
+  database could open an imported share, as they could already open the owner's data directly.
+
+### D61. The share is a snapshot taken at approval
+
+- **Decision:** profile ciphertexts are copied into the share; files are referenced by object key with their keys
+  re-wrapped. Files uploaded after approval are not shared.
+- **Alternatives:** look up the owner's current data on every open and re-wrap it then.
+- **Why:** re-wrapping on open would need the master key at open time and would make K pointless. A snapshot also
+  matches what the owner agreed to when they approved. Copying the profile keeps the share working after the owner
+  edits it (an edit replaces the document and its DEKs).
+- **Trade-offs:** the requester sees the data as it was at approval. A file the owner deletes afterwards can't be
+  downloaded (its object is gone); the owner has to approve a new request to share new files.
+
+### D62. `sharing.Active` gates every open, not only import
+
+- **Decision:** the import, open and download handlers call `Active` first, in the same HTTP request. The service
+  methods take the `*sharing.Request` it returns. `Destroy` deletes the share document on revoke and expiry.
+- **Alternatives:** check only at import; rely on `Destroy` alone.
+- **Why:** revoke and expiry must take effect at once (D54). `Destroy` runs detached and its failure is only logged
+  (D55), so it can't be the security check.
+- **Trade-offs:** one extra MongoDB read per download.
+
+### D63. `crypto.DecryptWithKeys`: decrypt with keys that are already unwrapped
+
+- **Decision:** `internal/crypto` gains `DecryptWithKeys(ctx, alg, meta, dek, macKey, dst, src)`. `Envelope.open` now
+  unwraps and calls the same internal function, so both paths verify the HMAC before writing plaintext.
+- **Alternatives:** store a new `Meta` with K-wrapped keys; copy the stream and MAC code into `sharekey`.
+- **Why:** the MAC header covers `meta.WrappedDEK` and `meta.WrappedMACKey` (D8), so swapping in K-wrapped keys would
+  break every tag. Copying the code would mean two implementations of verify-then-decrypt to keep in step.
+- **Trade-offs:** a change to the shared crypto contract, additive only: `Encryptor` is unchanged.
+
+## Known limitations (share keys)
+
+- **Snapshot** (D61): later uploads and edits aren't shared; files deleted after approval can't be downloaded.
+- **The import rate limit is in memory** (resets on restart), as D29.
+- **No change-password flow re-encrypts pending share keys.** `encrypted_key` is tied to the requester's public key,
+  which `keypair.Rewrap` doesn't change, so a password change doesn't break it.
