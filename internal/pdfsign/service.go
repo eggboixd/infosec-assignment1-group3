@@ -67,7 +67,14 @@ type Service struct {
 	limiter *failureLimiter
 	slots   chan struct{}
 	now     func() time.Time
+	// format is the format SignFile writes. Both formats are always
+	// accepted when verifying.
+	format Format
 }
+
+// defaultFormat is CMS (adbe.pkcs7.detached), so a PDF downloaded from the
+// app also shows as signed in Adobe Reader, Foxit and other viewers (D52).
+const defaultFormat = FormatCMS
 
 // NewService returns a Service. In cmd/server:
 // pdfsign.NewService(filesSvc, keySvc).
@@ -78,13 +85,16 @@ func NewService(files fileStore, keys signingKeys) *Service {
 		limiter: newFailureLimiter(maxUnlockFailures, unlockWindow),
 		slots:   make(chan struct{}, maxConcurrent),
 		now:     time.Now,
+		format:  defaultFormat,
 	}
 }
 
 // SignFile signs the owner's stored PDF fileID with their signing key,
 // unlocked with password, and stores the signed copy as a new file named
 // "<name>-signed.pdf" in the same application slot as the original (or
-// with no slot if the original has none). The original is kept.
+// with no slot if the original has none). The original is kept. The
+// signature is a CMS adbe.pkcs7.detached signature that other PDF readers
+// can also check (FormatCMS).
 //
 // The PDF is decrypted, checked, signed and re-encrypted in memory; the
 // signed copy goes through the normal upload pipeline, so it is stored
@@ -151,7 +161,8 @@ func (s *Service) SignFile(ctx context.Context, signer Identity, fileID bson.Obj
 		}
 		n := len(after.Signatures)
 		if after.Status != StatusValid || n != len(before.Signatures)+1 ||
-			after.Signatures[n-1].SignerID != signer.UserID || !after.Signatures[n-1].CoversWholeFile {
+			after.Signatures[n-1].SignerID != signer.UserID || after.Signatures[n-1].Format != s.format ||
+			!after.Signatures[n-1].CoversWholeFile {
 			return errSignedCopyInvalid
 		}
 
@@ -178,7 +189,7 @@ func (s *Service) sign(ctx context.Context, signer Identity, password string, ra
 		return nil, err
 	}
 	defer wipeKey(priv)
-	return signPDF(ctx, raw, priv, signer, s.now())
+	return signPDF(ctx, raw, priv, signer, s.now(), s.format)
 }
 
 // VerifyFile verifies every signature in the owner's stored PDF fileID.

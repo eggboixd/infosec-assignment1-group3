@@ -136,16 +136,20 @@ func verifyOne(ctx context.Context, doc *pdfDoc, f sigField, keys keyDirectory) 
 		res.Format = FormatInApp
 	case subFilter == subFilterCMS:
 		res.Format = FormatCMS
-		res.Problem = ErrUnsupportedFormat
-		return res, nil
 	default:
 		res.Problem = ErrUnsupportedFormat
 		return res, nil
 	}
 
-	// 4. Signer and key.
+	// 4. Signer and key. Both formats name the signer inside the signed
+	// bytes. A CMS signature without our entries was made by another
+	// program: its signer isn't a user we know.
 	res.SignerName = cleanName(textString(d["Name"]))
 	res.SignedAt = parsePDFDate(d["M"])
+	if _, ours := d[keyKeyFP]; !ours && res.Format == FormatCMS {
+		res.Problem = ErrUnknownSigner
+		return res, nil
+	}
 	fp := rawString(d[keyKeyFP])
 	if len(fp) != 32 {
 		res.Problem = ErrMalformedSignature
@@ -177,22 +181,53 @@ func verifyOne(ctx context.Context, doc *pdfDoc, f sigField, keys keyDirectory) 
 	}
 	res.KeyMatches = true
 
-	// 5. The signature itself: k bytes, then only zero padding.
+	// 5. The signature itself.
+	rangesDigest := signedDigest(doc.raw, br)
+	if res.Format == FormatCMS {
+		res.Problem = checkCMSContents(contents, pub, signerID, rangesDigest)
+	} else {
+		res.Problem = checkInAppContents(contents, pub, rangesDigest)
+	}
+	res.Valid = res.Problem == nil
+	return res, nil
+}
+
+// checkInAppContents checks a raw in-app signature: k bytes, then only
+// zero padding, verifying over the ranges' digest.
+func checkInAppContents(contents []byte, pub *rsa.PublicKey, rangesDigest []byte) error {
 	k := (pub.N.BitLen() + 7) / 8
 	if len(contents) < k || !allZero(contents[k:]) {
-		res.Problem = ErrMalformedSignature
-		return res, nil
+		return ErrMalformedSignature
 	}
-	if err := verifyDigest(pub, signedDigest(doc.raw, br), contents[:k]); err != nil {
-		if errors.Is(err, ErrBadSignature) {
-			res.Problem = ErrBadSignature
-		} else {
-			res.Problem = ErrKeyMismatch // the registered key itself is unusable
+	return signatureProblem(verifyDigest(pub, rangesDigest, contents[:k]))
+}
+
+// checkCMSContents checks a CMS signature (followed only by zero padding)
+// against the registered key.
+func checkCMSContents(contents []byte, pub *rsa.PublicKey, signerID bson.ObjectID, rangesDigest []byte) error {
+	p, err := parseCMS(contents)
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedFormat) {
+			return ErrUnsupportedFormat
 		}
-		return res, nil
+		return ErrMalformedSignature
 	}
-	res.Valid = true
-	return res, nil
+	return signatureProblem(verifyCMS(p, pub, signerID.Hex(), rangesDigest))
+}
+
+// signatureProblem maps a verification error to the problem reported. A
+// problem with the registered key itself (it fails checkPublic) is shown
+// as a key mismatch: that key can't have made a valid signature.
+func signatureProblem(err error) error {
+	for _, p := range []error{ErrBadSignature, ErrKeyMismatch, ErrMalformedSignature, ErrUnsupportedFormat} {
+		if errors.Is(err, p) {
+			return p
+		}
+	}
+	if err != nil {
+		return ErrKeyMismatch
+	}
+	return nil
 }
 
 // checkByteRange validates f's /ByteRange against the file and returns it

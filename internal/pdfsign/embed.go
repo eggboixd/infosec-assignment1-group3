@@ -35,9 +35,10 @@ const sigFlags = 3
 // annotFlagsPrintLocked is /F for the widget: Print (4) | Locked (128).
 const annotFlagsPrintLocked = 132
 
-// signPDF returns raw with an in-app signature by priv for id at time now.
-// It neither reads nor writes anything outside memory.
-func signPDF(ctx context.Context, raw []byte, priv *rsa.PrivateKey, id Identity, now time.Time) ([]byte, error) {
+// signPDF returns raw with a signature by priv for id at time now, in
+// format (FormatInApp or FormatCMS). It neither reads nor writes anything
+// outside memory.
+func signPDF(ctx context.Context, raw []byte, priv *rsa.PrivateKey, id Identity, now time.Time, format Format) ([]byte, error) {
 	if priv == nil {
 		return nil, errBadKey
 	}
@@ -49,6 +50,19 @@ func signPDF(ctx context.Context, raw []byte, priv *rsa.PrivateKey, id Identity,
 	}
 	if id.UserID.IsZero() {
 		return nil, fmt.Errorf("pdfsign: sign: empty signer ID")
+	}
+	layout, ok := sigLayouts[format]
+	if !ok {
+		return nil, fmt.Errorf("%w: cannot sign as %q", ErrUnsupportedFormat, format)
+	}
+	// The certificate goes inside the CMS. Making it first means a failure
+	// here happens before any PDF work.
+	var certDER []byte
+	if format == FormatCMS {
+		var err error
+		if certDER, err = selfSignedCert(priv, id, now); err != nil {
+			return nil, err
+		}
 	}
 
 	doc, err := readPDF(ctx, raw)
@@ -160,7 +174,7 @@ func signPDF(ctx context.Context, raw []byte, priv *rsa.PrivateKey, id Identity,
 	}
 
 	// 4. The signature dictionary, with placeholders.
-	sigBody, brAt, contentsAt := inAppSigDict(id, fp, now)
+	sigBody, brAt, contentsAt := sigDict(layout, id, fp, now)
 	u.objects = append(u.objects, updateObject{nr: sigNr, gen: 0, body: sigBody})
 
 	w, err := u.write()
@@ -169,8 +183,8 @@ func signPDF(ctx context.Context, raw []byte, priv *rsa.PrivateKey, id Identity,
 	}
 	out := w.out
 	body := w.bodyAt[sigNr]
-	holeStart := body + int64(contentsAt)                 // the '<'
-	holeEnd := holeStart + 2 + 2*int64(inAppContentsSize) // after the '>'
+	holeStart := body + int64(contentsAt)                   // the '<'
+	holeEnd := holeStart + 2 + 2*int64(layout.contentsSize) // after the '>'
 	br := [4]int64{0, holeStart, holeEnd, int64(len(out)) - holeEnd}
 
 	// 5. Fill in /ByteRange (inside the signed bytes), then sign.
@@ -181,27 +195,51 @@ func signPDF(ctx context.Context, raw []byte, priv *rsa.PrivateKey, id Identity,
 	brText = append(brText, bytes.Repeat([]byte{' '}, byteRangeWidth-len(brText))...)
 	copy(out[body+int64(brAt):], brText)
 
-	sig, err := signDigest(priv, signedDigest(out, br))
+	digest := signedDigest(out, br)
+	var contents []byte
+	switch format {
+	case FormatInApp:
+		contents, err = signDigest(priv, digest)
+	case FormatCMS:
+		contents, err = buildCMS(priv, certDER, digest, now)
+	}
 	if err != nil {
 		return nil, err
 	}
-	hex.Encode(out[holeStart+1:], sig) // the rest of the hole stays '0'
+	if len(contents) > layout.contentsSize {
+		return nil, fmt.Errorf("pdfsign: %d-byte signature doesn't fit its %d-byte placeholder", len(contents), layout.contentsSize)
+	}
+	hex.Encode(out[holeStart+1:], contents) // the rest of the hole stays '0'
 	return out, nil
 }
 
-// inAppSigDict returns the signature dictionary body and the offsets,
-// within it, of the /ByteRange placeholder and of the '<' opening
-// /Contents. It is written as text, not with writeObject, because the
-// placeholders' positions must be known exactly.
-func inAppSigDict(id Identity, fp []byte, now time.Time) (body []byte, byteRangeAt, contentsAt int) {
+// sigLayout is what differs between the two formats in the signature
+// dictionary.
+type sigLayout struct {
+	filter, subFilter string
+	contentsSize      int // bytes reserved in /Contents
+}
+
+var sigLayouts = map[Format]sigLayout{
+	FormatInApp: {filterInApp, subFilterInApp, inAppContentsSize},
+	FormatCMS:   {filterCMS, subFilterCMS, cmsContentsSize},
+}
+
+// sigDict returns the signature dictionary body and the offsets, within
+// it, of the /ByteRange placeholder and of the '<' opening /Contents. It is
+// written as text, not with writeObject, because the placeholders'
+// positions must be known exactly. Both formats carry the same signed
+// identity entries (format.go); other readers ignore the ones they don't
+// know.
+func sigDict(l sigLayout, id Identity, fp []byte, now time.Time) (body []byte, byteRangeAt, contentsAt int) {
 	var b bytes.Buffer
-	b.WriteString("<</Type /Sig /Filter /" + filterInApp + " /SubFilter /" + subFilterInApp + "\n/ByteRange ")
+	b.WriteString("<</Type /Sig /Filter /" + l.filter + " /SubFilter /" + l.subFilter + "\n/ByteRange ")
 	byteRangeAt = b.Len()
 	b.Write(bytes.Repeat([]byte{' '}, byteRangeWidth))
 	b.WriteString("\n/Contents ")
 	contentsAt = b.Len()
 	b.WriteByte('<')
-	b.Write(bytes.Repeat([]byte{'0'}, 2*inAppContentsSize))
+	b.Write(bytes.Repeat([]byte{'0'}, 2*l.contentsSize))
 	b.WriteString(">\n")
 	// Everything below is signed (it is after the hole, in the second range).
 	fmt.Fprintf(&b, "/M (%s)\n", now.UTC().Format(pdfDateLayout))

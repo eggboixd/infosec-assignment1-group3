@@ -33,6 +33,7 @@ import (
 const (
 	filterInApp    = "SecureStore"
 	subFilterInApp = "SecureStore.rsa_sha256.v1"
+	filterCMS      = "Adobe.PPKLite"
 	subFilterCMS   = "adbe.pkcs7.detached"
 	keySigner      = "SecureStore.Signer"
 	keyKeyFP       = "SecureStore.KeyFP"

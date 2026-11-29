@@ -56,9 +56,8 @@ const (
 	// fingerprint inside the signed bytes.
 	FormatInApp Format = "securestore"
 	// FormatCMS is /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached:
-	// a CMS SignedData with a self-signed certificate, which Adobe Reader and
-	// Foxit can also check. Until that format is implemented, such signatures
-	// are reported with ErrUnsupportedFormat.
+	// a CMS SignedData with a self-signed certificate, which Adobe Reader,
+	// Foxit and other viewers can also check. SignFile uses it by default.
 	FormatCMS Format = "adbe.pkcs7.detached"
 )
 

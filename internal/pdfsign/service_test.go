@@ -474,3 +474,50 @@ func TestFailureLimiterSweep(t *testing.T) {
 		t.Fatalf("%d keys tracked after sweep", len(l.hits))
 	}
 }
+
+// SignFile writes CMS by default (so Adobe shows the signature), the
+// in-app format still works when selected, and a CMS signature can be
+// added on top of an in-app one.
+func TestSignFileFormats(t *testing.T) {
+	ctx := context.Background()
+	e := newServiceEnv(t)
+	if e.svc.format != FormatCMS {
+		t.Fatalf("default format %q, want %q", e.svc.format, FormatCMS)
+	}
+	id := e.files.add(e.ana.id.UserID, "cv.pdf", "application/pdf", files.SlotCV, simplePDF())
+	rec, err := e.svc.SignFile(ctx, e.ana.id, id, "ana-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := e.svc.VerifyFile(ctx, e.ana.id.UserID, rec.ID)
+	if err != nil || rep.Status != StatusValid || rep.Signatures[0].Format != FormatCMS {
+		t.Fatalf("default: %+v, %v", rep, err)
+	}
+	if !bytes.Contains(e.files.data[rec.ID], []byte("/SubFilter /adbe.pkcs7.detached")) {
+		t.Fatal("stored copy is not adbe.pkcs7.detached")
+	}
+
+	inApp := newServiceEnv(t)
+	inApp.svc.format = FormatInApp
+	id2 := inApp.files.add(inApp.ana.id.UserID, "cv.pdf", "application/pdf", "", simplePDF())
+	rec2, err := inApp.svc.SignFile(ctx, inApp.ana.id, id2, "ana-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep, _ := inApp.svc.VerifyFile(ctx, inApp.ana.id.UserID, rec2.ID); rep.Status != StatusValid || rep.Signatures[0].Format != FormatInApp {
+		t.Fatalf("in-app: %+v", rep)
+	}
+	// Now Budi's CMS-default service signs the in-app signed file.
+	inAppSigned := inApp.files.data[rec2.ID]
+	id3 := e.files.add(e.budi.id.UserID, "from-ana.pdf", "application/pdf", "", inAppSigned)
+	e.vault.keys[inApp.ana.id.UserID] = inApp.ana.priv // same directory for both signers
+	rec3, err := e.svc.SignFile(ctx, e.budi.id, id3, "budi-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err = e.svc.VerifyFile(ctx, e.budi.id.UserID, rec3.ID)
+	if err != nil || rep.Status != StatusValid || len(rep.Signatures) != 2 ||
+		rep.Signatures[0].Format != FormatInApp || rep.Signatures[1].Format != FormatCMS {
+		t.Fatalf("mixed: %+v, %v", rep, err)
+	}
+}
