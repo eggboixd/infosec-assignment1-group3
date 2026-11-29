@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"html"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -45,10 +46,14 @@ func (f fakeSigner) VerifyUpload(ctx context.Context, r io.Reader) (*pdfsign.Rep
 }
 
 func testEngine(t *testing.T, svc signer) *gin.Engine {
+	return testEngineWithMaxBody(t, svc, 2<<20)
+}
+
+func testEngineWithMaxBody(t *testing.T, svc signer, maxBody int64) *gin.Engine {
 	t.Helper()
 	engine, err := web.NewEngine(web.Options{
 		Mode:         gin.TestMode,
-		MaxBodyBytes: 2 << 20,
+		MaxBodyBytes: maxBody,
 		BodyLimits:   map[string]int64{"/pdf/verify": pdfsign.MaxSize + (1 << 20)},
 		Features:     []web.RouteRegistrar{NewHandler(svc)},
 		RequireAuth:  func(c *gin.Context) { auth.SetCurrentUser(c, uiTestUser) },
@@ -226,4 +231,142 @@ func TestVerifyErrorMapsTooManySignatures(t *testing.T) {
 	if status != http.StatusUnprocessableEntity || message != msgTooMany {
 		t.Fatalf("verifyError(ErrTooManySignatures) = %d, %q; want 422, %q", status, message, msgTooMany)
 	}
+}
+
+func TestSignFileRateLimitSetsRetryAfter(t *testing.T) {
+	engine := testEngine(t, fakeSigner{
+		signFn: func(context.Context, pdfsign.Identity, bson.ObjectID, string) (*files.FileRecord, error) {
+			return nil, &pdfsign.RateLimitError{RetryAfter: time.Minute}
+		},
+	})
+	request := signRequest(uiTestFileID.Hex())
+	response := perform(engine, request)
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "60" {
+		t.Fatalf("rate limited sign = %d, Retry-After %q; want 429 and 60", response.Code, response.Header().Get("Retry-After"))
+	}
+}
+
+func TestVerifyStoredFileMapsMissingAndMalformedIDs(t *testing.T) {
+	calls := 0
+	engine := testEngine(t, fakeSigner{
+		verifyFn: func(_ context.Context, ownerID, fileID bson.ObjectID) (*pdfsign.Report, error) {
+			calls++
+			if ownerID != uiTestUser.ID || fileID != uiTestFileID {
+				t.Fatalf("VerifyFile args = owner %s, file %s", ownerID.Hex(), fileID.Hex())
+			}
+			return nil, files.ErrNotFound
+		},
+	})
+	missing := perform(engine, httptest.NewRequest(http.MethodGet, "/files/"+uiTestFileID.Hex()+"/verify", nil))
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("missing file verify = %d, want 404: %s", missing.Code, missing.Body.String())
+	}
+	malformed := perform(engine, httptest.NewRequest(http.MethodGet, "/files/not-an-object-id/verify", nil))
+	if malformed.Code != http.StatusNotFound {
+		t.Fatalf("malformed ID verify = %d, want 404: %s", malformed.Code, malformed.Body.String())
+	}
+	if calls != 1 {
+		t.Fatalf("VerifyFile called %d times, want only for the well-formed ID", calls)
+	}
+}
+
+func TestSignFileMapsExpectedServiceErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     error
+		status  int
+		message string
+	}{
+		{"no keys", keypair.ErrNoKeys, http.StatusConflict, msgNoKeys},
+		{"encrypted PDF", pdfsign.ErrEncrypted, http.StatusUnprocessableEntity, msgEncrypted},
+		{"invalid existing signature", pdfsign.ErrExistingSignatureInvalid, http.StatusConflict, msgBadExisting},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			engine := testEngine(t, fakeSigner{
+				signFn: func(context.Context, pdfsign.Identity, bson.ObjectID, string) (*files.FileRecord, error) {
+					return nil, tt.err
+				},
+			})
+			response := perform(engine, signRequest(uiTestFileID.Hex()))
+			if response.Code != tt.status || !strings.Contains(html.UnescapeString(response.Body.String()), tt.message) {
+				t.Fatalf("sign error response = %d, want %d with %q: %s", response.Code, tt.status, tt.message, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestInvalidVerificationReportUsesAlertRole(t *testing.T) {
+	engine := testEngine(t, fakeSigner{
+		verifyFn: func(context.Context, bson.ObjectID, bson.ObjectID) (*pdfsign.Report, error) {
+			return signedReport(pdfsign.StatusInvalid), nil
+		},
+	})
+	response := perform(engine, httptest.NewRequest(http.MethodGet, "/files/"+uiTestFileID.Hex()+"/verify", nil))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `class="pdf-verdict pdf-verdict--invalid" role="alert"`) {
+		t.Fatalf("invalid report did not render as an alert: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestVerifyUploadRejectsInvalidMultipartInputs(t *testing.T) {
+	engine := testEngine(t, fakeSigner{})
+	plain := httptest.NewRequest(http.MethodPost, "/pdf/verify", strings.NewReader("not multipart"))
+	plain.Header.Set("Content-Type", "text/plain")
+	response := perform(engine, plain)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), msgBadUpload) {
+		t.Fatalf("non-multipart upload = %d, want friendly 400: %s", response.Code, response.Body.String())
+	}
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("other", "not a file"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/pdf/verify", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	response = perform(engine, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), msgBadUpload) {
+		t.Fatalf("first multipart part not named file = %d, want friendly 400: %s", response.Code, response.Body.String())
+	}
+}
+
+func TestVerifyUploadAcceptsNearMaximumPDFSize(t *testing.T) {
+	const size = pdfsign.MaxSize - (1 << 20)
+	pdf := bytes.Repeat([]byte("p"), size)
+	var gotSize int64
+	engine := testEngineWithMaxBody(t, fakeSigner{
+		uploadFn: func(_ context.Context, r io.Reader) (*pdfsign.Report, error) {
+			var err error
+			gotSize, err = io.Copy(io.Discard, r)
+			return signedReport(pdfsign.StatusUnsigned), err
+		},
+	}, pdfsign.MaxSize+(1<<20))
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "near-limit.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(pdf); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/pdf/verify", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	response := perform(engine, request)
+	if response.Code != http.StatusOK || gotSize != int64(size) {
+		t.Fatalf("near-limit upload = %d, VerifyUpload read %d bytes; want 200 and %d", response.Code, gotSize, size)
+	}
+}
+
+func signRequest(id string) *http.Request {
+	form := url.Values{"password": {"test-password"}}
+	request := httptest.NewRequest(http.MethodPost, "/files/"+id+"/sign", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return request
 }
