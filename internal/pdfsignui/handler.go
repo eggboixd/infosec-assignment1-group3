@@ -278,6 +278,8 @@ func verifyError(err error) (int, string) {
 		return http.StatusUnprocessableEntity, msgNotPDF
 	case errors.Is(err, pdfsign.ErrEncrypted):
 		return http.StatusUnprocessableEntity, msgEncrypted
+	case errors.Is(err, pdfsign.ErrTooManySignatures):
+		return http.StatusUnprocessableEntity, msgTooMany
 	case errors.Is(err, pdfsign.ErrTooLarge):
 		return http.StatusRequestEntityTooLarge, msgTooLarge
 	case errors.Is(err, crypto.ErrAuthentication), errors.Is(err, files.ErrCorrupt):

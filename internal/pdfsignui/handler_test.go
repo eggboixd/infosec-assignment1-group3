@@ -220,3 +220,10 @@ func TestVerifyErrorMapsMaxBytesError(t *testing.T) {
 		t.Fatalf("verifyError(MaxBytesError) = %d, %q; want 413, %q", status, message, msgTooLarge)
 	}
 }
+
+func TestVerifyErrorMapsTooManySignatures(t *testing.T) {
+	status, message := verifyError(errors.Join(errors.New("verify failed"), pdfsign.ErrTooManySignatures))
+	if status != http.StatusUnprocessableEntity || message != msgTooMany {
+		t.Fatalf("verifyError(ErrTooManySignatures) = %d, %q; want 422, %q", status, message, msgTooMany)
+	}
+}
