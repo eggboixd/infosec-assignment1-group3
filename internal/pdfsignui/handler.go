@@ -268,7 +268,10 @@ func (h *Handler) verifyUpload(c *gin.Context) {
 }
 
 func verifyError(err error) (int, string) {
+	var maxBytesErr *http.MaxBytesError
 	switch {
+	case errors.As(err, &maxBytesErr):
+		return http.StatusRequestEntityTooLarge, msgTooLarge
 	case errors.Is(err, files.ErrNotFound):
 		return http.StatusNotFound, msgNotFound
 	case errors.Is(err, pdfsign.ErrNotPDF):

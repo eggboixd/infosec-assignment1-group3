@@ -135,6 +135,7 @@ func run() error {
 	engine, err := web.NewEngine(web.Options{
 		Mode:         cfg.GinMode,
 		MaxBodyBytes: cfg.MaxBodyBytes,
+		BodyLimits:   map[string]int64{"/pdf/verify": pdfsign.MaxSize + (1 << 20)},
 		HealthChecks: []web.HealthCheck{
 			{Name: "mongodb", Pinger: mongo},
 			{Name: "minio", Pinger: objects},

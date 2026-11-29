@@ -49,6 +49,7 @@ func testEngine(t *testing.T, svc signer) *gin.Engine {
 	engine, err := web.NewEngine(web.Options{
 		Mode:         gin.TestMode,
 		MaxBodyBytes: 2 << 20,
+		BodyLimits:   map[string]int64{"/pdf/verify": pdfsign.MaxSize + (1 << 20)},
 		Features:     []web.RouteRegistrar{NewHandler(svc)},
 		RequireAuth:  func(c *gin.Context) { auth.SetCurrentUser(c, uiTestUser) },
 	})
@@ -180,5 +181,42 @@ func TestVerifyUploadPassesPDFReaderWithoutStoringIt(t *testing.T) {
 	res := perform(engine, req)
 	if res.Code != http.StatusOK || !bytes.Equal(got, pdf) || !strings.Contains(res.Body.String(), "Unsigned PDF") {
 		t.Fatalf("upload verification = %d, bytes %q, body %s", res.Code, got, res.Body.String())
+	}
+}
+
+func TestVerifyUploadAcceptsPDFLargerThanFormLimit(t *testing.T) {
+	pdf := bytes.Repeat([]byte("p"), 100<<10)
+	var gotSize int
+	engine := testEngine(t, fakeSigner{
+		uploadFn: func(_ context.Context, r io.Reader) (*pdfsign.Report, error) {
+			data, err := io.ReadAll(r)
+			gotSize = len(data)
+			return signedReport(pdfsign.StatusUnsigned), err
+		},
+	})
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "sample.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(pdf); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/pdf/verify", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	response := perform(engine, request)
+	if response.Code != http.StatusOK || gotSize != len(pdf) {
+		t.Fatalf("upload response = %d, reader got %d bytes; want 200 and %d bytes", response.Code, gotSize, len(pdf))
+	}
+}
+
+func TestVerifyErrorMapsMaxBytesError(t *testing.T) {
+	status, message := verifyError(&http.MaxBytesError{Limit: 64 << 10})
+	if status != http.StatusRequestEntityTooLarge || message != msgTooLarge {
+		t.Fatalf("verifyError(MaxBytesError) = %d, %q; want 413, %q", status, message, msgTooLarge)
 	}
 }
