@@ -1344,6 +1344,23 @@ step by step: [sharekeys.md](sharekeys.md).
   break every tag. Copying the code would mean two implementations of verify-then-decrypt to keep in step.
 - **Trade-offs:** a change to the shared crypto contract, additive only: `Encryptor` is unchanged.
 
+### D64. PDF signing asks for the password per action and verification checks the registered key
+
+- **Decision:** the sign form asks for the user's password on every signing request and never saves it. The verify
+  page shows signature status and the signing-key fingerprint; an uploaded PDF is verified in memory and is not
+  stored. The upload route accepts at most `pdfsign.MaxSize` plus multipart overhead, still bounded by the global
+  request-body limit. The page explains that Adobe Reader can report an intact signature while showing the
+  self-signed certificate's identity as unknown.
+- **Alternatives:** keep an unlocked signing key in the session; trust the PDF's signer-name label; store uploaded
+  PDFs after verification; raise the small form limit for every route.
+- **Why:** asking per action limits how long the password is exposed. Verification must check both the signature and
+  the registered public key, while the fingerprint lets users compare keys outside the app. Keeping uploads in
+  memory avoids adding another persistent copy of applicants' documents. A route-specific body limit supports real
+  PDFs without making login and other forms accept large multipart bodies.
+- **Trade-offs:** users type their password each time they sign. Adobe Reader does not trust the self-signed identity;
+  users must check the registered key in this app. Verify requests can use up to the configured PDF size plus
+  multipart overhead.
+
 ## Known limitations (share keys)
 
 - **Snapshot** (D61): later uploads and edits aren't shared; files deleted after approval can't be downloaded.
