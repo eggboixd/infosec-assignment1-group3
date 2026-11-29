@@ -24,3 +24,6 @@ docker-compose.override.yml
 .vscode/
 *.swp
 .DS_Store
+
+# Local signed sample PDFs (internal/pdfsign TestWriteReaderSamples)
+/out/
