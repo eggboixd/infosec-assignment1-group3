@@ -15,17 +15,6 @@ import (
 	"time"
 )
 
-// addMeasuredTime records actual cipher or MAC work. A platform timer can
-// quantize a very short interval to zero; round that interval up by one
-// nanosecond so non-empty work remains visible to the benchmark.
-func addMeasuredTime(clock *Clock, start time.Time) {
-	d := time.Since(start)
-	if d <= 0 {
-		d = time.Nanosecond
-	}
-	clock.Add(d)
-}
-
 const (
 	// macKeySize is the HMAC-SHA256 key length: the hash output size, which
 	// RFC 2104 recommends as the minimum.
@@ -134,7 +123,7 @@ func (e *Envelope) seal(clock *Clock, alg Algorithm, dst io.Writer, src io.Reade
 		return Meta{}, fmt.Errorf("encrypt %s: %w", alg, err)
 	}
 	mac := newMAC(macKey, meta)
-	addMeasuredTime(clock, start)
+	clock.Add(time.Since(start))
 
 	buf := make([]byte, chunkSize)
 	defer clear(buf)
@@ -145,7 +134,7 @@ func (e *Envelope) seal(clock *Clock, alg Algorithm, dst io.Writer, src io.Reade
 			start := time.Now()
 			stream.XORKeyStream(chunk, chunk) // in place: chunk now holds ciphertext
 			mac.Write(chunk)                  // MAC the ciphertext, not the plaintext
-			addMeasuredTime(clock, start)
+			clock.Add(time.Since(start))
 			if _, werr := dst.Write(chunk); werr != nil {
 				return Meta{}, fmt.Errorf("encrypt %s: write: %w", alg, werr)
 			}
@@ -160,7 +149,7 @@ func (e *Envelope) seal(clock *Clock, alg Algorithm, dst io.Writer, src io.Reade
 
 	start = time.Now()
 	meta.Tag = mac.Sum(nil)
-	addMeasuredTime(clock, start)
+	clock.Add(time.Since(start))
 	return meta, nil
 }
 
@@ -233,7 +222,7 @@ func openKeys(clock *Clock, alg Algorithm, meta Meta, dek, macKey []byte, dst io
 	}
 	start := time.Now()
 	mac := newMAC(macKey, meta)
-	addMeasuredTime(clock, start)
+	clock.Add(time.Since(start))
 	verified, err := macAll(clock, mac, src, buf)
 	if err != nil {
 		return fmt.Errorf("decrypt %s: verify: %w", alg, err)
@@ -255,7 +244,7 @@ func openKeys(clock *Clock, alg Algorithm, meta Meta, dek, macKey []byte, dst io
 	// The MAC is computed again in this pass. If the stored object changed
 	// between the two passes, this is how we notice.
 	mac = newMAC(macKey, meta)
-	addMeasuredTime(clock, start)
+	clock.Add(time.Since(start))
 
 	var decrypted int64
 	for {
@@ -265,7 +254,7 @@ func openKeys(clock *Clock, alg Algorithm, meta Meta, dek, macKey []byte, dst io
 			start := time.Now()
 			mac.Write(chunk)                  // MAC the ciphertext before it is overwritten
 			stream.XORKeyStream(chunk, chunk) // in place: chunk now holds plaintext
-			addMeasuredTime(clock, start)
+			clock.Add(time.Since(start))
 			decrypted += int64(n)
 			if _, werr := dst.Write(chunk); werr != nil {
 				return fmt.Errorf("decrypt %s: write: %w", alg, werr)
@@ -292,7 +281,7 @@ func macAll(clock *Clock, mac hash.Hash, src io.Reader, buf []byte) (int64, erro
 		if n > 0 {
 			start := time.Now()
 			mac.Write(buf[:n])
-			addMeasuredTime(clock, start)
+			clock.Add(time.Since(start))
 			total += int64(n)
 		}
 		if errors.Is(err, io.EOF) {
