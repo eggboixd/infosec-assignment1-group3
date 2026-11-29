@@ -133,7 +133,7 @@ func TestVerifyStoredFileShowsStatusAndFingerprint(t *testing.T) {
 		},
 	})
 	res := perform(engine, httptest.NewRequest(http.MethodGet, "/files/"+uiTestFileID.Hex()+"/verify", nil))
-	for _, want := range []string{"Signature valid", "Fingerprint (SHA-256)", "1a2b 3c4d", "Claimed signing time", "Registered key matches: yes"} {
+	for _, want := range []string{"Signature valid", "Signed by alice.", "Fingerprint (SHA-256)", "1a2b 3c4d", "Claimed signing time", "Registered key matches: yes"} {
 		if !strings.Contains(res.Body.String(), want) {
 			t.Errorf("verification page missing %q", want)
 		}
@@ -241,8 +241,21 @@ func TestSignFileRateLimitSetsRetryAfter(t *testing.T) {
 	})
 	request := signRequest(uiTestFileID.Hex())
 	response := perform(engine, request)
-	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "60" {
-		t.Fatalf("rate limited sign = %d, Retry-After %q; want 429 and 60", response.Code, response.Header().Get("Retry-After"))
+	body := html.UnescapeString(response.Body.String())
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "60" || !strings.Contains(body, "Try again in 60 s.") {
+		t.Fatalf("rate limited sign = %d, Retry-After %q, body %q; want 429, 60 and a matching wait message", response.Code, response.Header().Get("Retry-After"), body)
+	}
+}
+
+func TestSignFileCancellationReturnsRequestTimeout(t *testing.T) {
+	engine := testEngine(t, fakeSigner{
+		signFn: func(context.Context, pdfsign.Identity, bson.ObjectID, string) (*files.FileRecord, error) {
+			return nil, context.Canceled
+		},
+	})
+	response := perform(engine, signRequest(uiTestFileID.Hex()))
+	if response.Code != http.StatusRequestTimeout {
+		t.Fatalf("cancelled sign status = %d, want 408", response.Code)
 	}
 }
 

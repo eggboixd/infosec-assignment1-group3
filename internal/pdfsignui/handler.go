@@ -4,6 +4,7 @@ package pdfsignui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -25,7 +26,7 @@ const (
 	msgNotFound    = "We couldn't find that file."
 	msgWrongPass   = "Wrong password."
 	msgNoKeys      = "Your signing keys are not available yet. Log in again and try once more."
-	msgRateLimited = "Too many signing attempts. Wait before trying again."
+	msgRateLimited = "Too many signing attempts. Try again later."
 	msgNotPDF      = "This file is not a readable PDF."
 	msgEncrypted   = "Password-protected PDFs can't be signed or verified."
 	msgUnsupported = "This PDF can't be signed safely. Try re-saving it (Print → Save as PDF)."
@@ -80,7 +81,12 @@ func makeReportView(rep *pdfsign.Report) reportView {
 	v := reportView{Status: rep.Status, FileSize: rep.FileSize, AppendedBytes: rep.AppendedBytes}
 	switch rep.Status {
 	case pdfsign.StatusValid:
-		v.StatusTitle, v.StatusText = "Signature valid", "Every signature matches its registered signing key, and the newest signature covers the whole file."
+		signerName := "unknown signer"
+		if len(rep.Signatures) > 0 && rep.Signatures[len(rep.Signatures)-1].SignerName != "" {
+			signerName = rep.Signatures[len(rep.Signatures)-1].SignerName
+		}
+		v.StatusTitle = "Signature valid"
+		v.StatusText = fmt.Sprintf("Signed by %s. Every signature matches its registered signing key, and the newest signature covers the whole file.", signerName)
 	case pdfsign.StatusModified:
 		v.StatusTitle, v.StatusText = "File changed after signing", "The signature is valid for an earlier version, but bytes were added afterward. Those bytes may change what a PDF viewer shows."
 	case pdfsign.StatusInvalid:
@@ -150,7 +156,7 @@ func (h *Handler) sign(c *gin.Context) {
 	}
 	if c.Request.Context().Err() != nil || errors.Is(err, context.Canceled) {
 		slog.Info("pdfsignui: signing request cancelled", "user_id", user.ID.Hex(), "file_id", id.Hex())
-		c.Abort()
+		c.AbortWithStatus(http.StatusRequestTimeout)
 		return
 	}
 	status, message := signError(err)
@@ -162,6 +168,7 @@ func (h *Handler) sign(c *gin.Context) {
 		if errors.As(err, &rateErr) {
 			seconds := max(int(rateErr.RetryAfter.Round(time.Second).Seconds()), 1)
 			c.Header("Retry-After", strconv.Itoa(seconds))
+			message = fmt.Sprintf("Too many signing attempts. Try again in %d s.", seconds)
 		}
 	}
 	renderError(c, user, status, message)
