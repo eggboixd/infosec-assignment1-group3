@@ -52,7 +52,7 @@
         </div>
         {{if .IsPDF}}
         <a class="btn btn--small" href="/files/{{.ID.Hex}}/verify">Verify signatures</a>
-        <form method="post" action="/files/{{.ID.Hex}}/sign" class="pdf-sign-form">
+        <form method="post" action="/files/{{.ID.Hex}}/sign" class="pdf-sign-form" data-gembi-busy="Signing…">
           <label>Password to sign
             <input name="password" type="password" autocomplete="off" required maxlength="256">
           </label>
@@ -111,7 +111,7 @@
         <td data-label="PDF actions">
           {{if .IsPDF}}
           <a class="btn btn--small" href="/files/{{.ID.Hex}}/verify">Verify</a>
-          <form method="post" action="/files/{{.ID.Hex}}/sign" class="pdf-sign-form">
+          <form method="post" action="/files/{{.ID.Hex}}/sign" class="pdf-sign-form" data-gembi-busy="Signing…">
             <label>Password to sign
               <input name="password" type="password" autocomplete="off" required maxlength="256">
             </label>
