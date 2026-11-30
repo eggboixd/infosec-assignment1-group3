@@ -18,6 +18,8 @@ import (
 	"github.com/eggboixd/infosec-assignment1-group3/internal/crypto"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/files"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/keypair"
+	"github.com/eggboixd/infosec-assignment1-group3/internal/pdfsign"
+	"github.com/eggboixd/infosec-assignment1-group3/internal/pdfsignui"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/platform/minio"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/platform/mongodb"
 	"github.com/eggboixd/infosec-assignment1-group3/internal/profile"
@@ -128,10 +130,12 @@ func run() error {
 	}
 	shareSvc := sharing.NewService(sharing.NewStore(db.Collection(mongodb.ShareRequestsCollection)), users, keySvc, shareKeySvc)
 	applicationsSvc := applications.NewService(applications.NewStore(db.Collection(mongodb.ApplicationsCollection)), profileSvc, filesSvc, enc, applicationIndexKey)
+	pdfSignSvc := pdfsign.NewService(filesSvc, keySvc)
 
 	engine, err := web.NewEngine(web.Options{
 		Mode:         cfg.GinMode,
 		MaxBodyBytes: cfg.MaxBodyBytes,
+		BodyLimits:   map[string]int64{"/pdf/verify": pdfsign.MaxSize + (1 << 20)},
 		HealthChecks: []web.HealthCheck{
 			{Name: "mongodb", Pinger: mongo},
 			{Name: "minio", Pinger: objects},
@@ -145,6 +149,7 @@ func run() error {
 			sharing.NewHandler(shareSvc),
 			sharekey.NewHandler(shareKeySvc, shareSvc),
 			files.NewHandler(filesSvc),
+			pdfsignui.NewHandler(pdfSignSvc),
 			benchmark.NewHandler(benchStore),
 		},
 	})

@@ -297,7 +297,9 @@ func TestHTTPHostileFilename(t *testing.T) {
 
 func TestHTTPDownloadRecordsBenchmark(t *testing.T) {
 	r := newHTTPRig(t)
-	r.upload(t, "document", "a.pdf", sample(t, "sample.pdf"))
+	pdf := sample(t, "sample.pdf")
+	largePDF := bytes.Repeat(pdf, (3<<20+len(pdf)-1)/len(pdf))[:3<<20]
+	r.upload(t, "document", "a.pdf", largePDF)
 	rec := r.onlyFile(t)
 	r.do(httptest.NewRequest(http.MethodGet, "/files/"+rec.ID.Hex()+"/download?alg=aes", nil))
 

@@ -20,11 +20,12 @@ func Measure(ctx context.Context, alg crypto.Algorithm, op Operation, fn func(ct
 	start := time.Now()
 	n, err := fn(ctx)
 	total := time.Since(start)
+	cryptoDuration := clock.Elapsed()
 	return Record{
 		Algorithm:      alg,
 		Operation:      op,
 		Bytes:          n,
-		CryptoDuration: clock.Elapsed(),
+		CryptoDuration: cryptoDuration,
 		TotalDuration:  total,
 		CreatedAt:      start.UTC(),
 	}, err

@@ -328,7 +328,7 @@ func (s *Service) List(ctx context.Context, ownerID bson.ObjectID) ([]FileView, 
 			name = nameUnavailable
 		}
 		out = append(out, FileView{
-			ID: rec.ID, Name: name, NameOK: ok, Kind: rec.Kind, Slot: rec.Slot, Size: rec.Size, CreatedAt: rec.CreatedAt,
+			ID: rec.ID, Name: name, NameOK: ok, Kind: rec.Kind, Slot: rec.Slot, IsPDF: rec.MIMEType == "application/pdf", Size: rec.Size, CreatedAt: rec.CreatedAt,
 		})
 	}
 	return out, nil

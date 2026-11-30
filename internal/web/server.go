@@ -21,6 +21,9 @@ type Options struct {
 	Mode string
 	// MaxBodyBytes caps every request body.
 	MaxBodyBytes int64
+	// BodyLimits overrides the default form-body cap for selected request
+	// paths. Each override is still capped by MaxBodyBytes.
+	BodyLimits map[string]int64
 	// HealthChecks are pinged by GET /healthz.
 	HealthChecks []HealthCheck
 	// Features are mounted in order.
@@ -48,7 +51,7 @@ func NewEngine(opts Options) (*gin.Engine, error) {
 		gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/healthz"}}),
 		securityHeaders(),
 		crossOriginProtection(),
-		maxBodySize(opts.MaxBodyBytes),
+		maxBodySize(opts.MaxBodyBytes, opts.BodyLimits),
 	)
 	if opts.Session != nil {
 		r.Use(opts.Session)

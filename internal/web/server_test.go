@@ -72,6 +72,12 @@ func (stubFiles) RegisterRoutes(_, protected *gin.RouterGroup) {
 	protected.DELETE("/files/:id", stub)
 }
 
+type stubPDFVerify struct{}
+
+func (stubPDFVerify) RegisterRoutes(_, protected *gin.RouterGroup) {
+	protected.POST("/pdf/verify", func(c *gin.Context) { c.Status(http.StatusNotImplemented) })
+}
+
 // stubHome mounts "/" on the public group, as applications.Handler does.
 type stubHome struct{}
 
@@ -231,6 +237,23 @@ func TestFormBodyLimit(t *testing.T) {
 	}
 }
 
+func TestRouteSpecificBodyLimit(t *testing.T) {
+	r, err := NewEngine(Options{
+		MaxBodyBytes: 1 << 20,
+		BodyLimits:   map[string]int64{"/pdf/verify": 256 << 10},
+		Features:     []RouteRegistrar{stubPDFVerify{}},
+		RequireAuth:  func(*gin.Context) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/pdf/verify", bytes.NewReader(make([]byte, 100<<10))))
+	if w.Code != http.StatusNotImplemented {
+		t.Fatalf("100 KiB verify upload status = %d, want handler status %d", w.Code, http.StatusNotImplemented)
+	}
+}
+
 func TestCrossOriginProtection(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -270,7 +293,7 @@ func TestCrossOriginProtection(t *testing.T) {
 func TestMaxBodySizeCapsUndeclaredLength(t *testing.T) {
 	var readErr error
 	r := gin.New()
-	r.Use(maxBodySize(8))
+	r.Use(maxBodySize(8, nil))
 	r.POST("/", func(c *gin.Context) {
 		_, readErr = c.Request.Body.Read(make([]byte, 64))
 		c.Status(http.StatusOK)

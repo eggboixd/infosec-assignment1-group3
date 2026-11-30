@@ -1,0 +1,51 @@
+{{define "pdfverify.html"}}{{template "header" .}}
+<section class="card">
+  <h1>Verify PDF signatures</h1>
+  <p>Check a PDF stored in your application, or upload a PDF to verify it without saving it.</p>
+  <p class="hint" role="note">In Adobe Reader, the signature may show as intact (“not modified”) while the signer identity is “unknown”. Our certificate is self-signed, not issued by a certificate authority; that is expected. Use this page to check the registered key and fingerprint.</p>
+  {{if .Upload}}
+  <form method="post" action="/pdf/verify" enctype="multipart/form-data" class="stacked-form">
+    <label>PDF file
+      <input type="file" name="file" accept="application/pdf,.pdf" required>
+    </label>
+    <button type="submit" class="btn--primary">Verify PDF</button>
+  </form>
+  {{else}}
+  <p><a class="btn" href="/pdf/verify">Verify another uploaded PDF</a></p>
+  {{end}}
+</section>
+
+{{if .Error}}
+<section class="card" aria-labelledby="verify-error-title">
+  <div class="form-errors" role="alert"><p id="verify-error-title">{{.Error}}</p></div>
+</section>
+{{end}}
+
+{{with .Report}}
+<section class="card" aria-labelledby="verdict-title">
+  <div class="pdf-verdict pdf-verdict--{{.Status}}" role="{{if eq .Status "invalid"}}alert{{else}}status{{end}}">
+    <h2 id="verdict-title">{{.StatusTitle}}</h2>
+    <p>{{.StatusText}}</p>
+    <p>File size: {{humanBytes .FileSize}}</p>
+    {{if eq .Status "modified"}}<p>Bytes added after the newest signature: {{humanBytes .AppendedBytes}}</p>{{end}}
+  </div>
+  {{if .Signatures}}
+  <h2>Signature details</h2>
+  {{range .Signatures}}
+  <article class="pdf-signature">
+    <h3>Signature {{.Number}}{{if .CoveredByLater}} <span class="muted">(document was signed again later)</span>{{end}}</h3>
+    <p>Signer name (label): <strong>{{if .SignerName}}{{.SignerName}}{{else}}Unknown{{end}}</strong></p>
+    <p>Fingerprint (SHA-256): <code>{{if .Fingerprint}}{{.Fingerprint}}{{else}}Unavailable{{end}}</code></p>
+    <p>Signature check: {{if .Valid}}valid{{else}}not valid{{end}}. Registered key matches: {{if .KeyMatches}}yes{{else}}no{{end}}.</p>
+    {{if .Problem}}<p role="alert">{{.Problem}}</p>{{end}}
+    {{if .SignedAt}}<p>Claimed signing time: {{.SignedAt}}</p>{{end}}
+    {{if .CoversWholeFile}}<p>This signature covers the whole file.</p>{{else}}<p>This signature covers an earlier revision.</p>{{end}}
+    {{if .Format}}<p>Format: {{.Format}}</p>{{end}}
+  </article>
+  {{end}}
+  {{else}}
+  <p>No signature details to show.</p>
+  {{end}}
+</section>
+{{end}}
+{{template "footer" .}}{{end}}

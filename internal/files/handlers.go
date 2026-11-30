@@ -288,6 +288,8 @@ func (h *Handler) render(c *gin.Context, status int, files []FileView, errMsg st
 	flash := auth.TakeFlash(c)
 	if errMsg != "" {
 		flash = &auth.Flash{Kind: "error", Message: errMsg}
+	} else if c.Query("signed") == "1" {
+		flash = &auth.Flash{Kind: "success", Message: "Signed PDF saved as a new file."}
 	}
 	cl := BuildChecklist(files)
 	c.HTML(status, "files.html", gin.H{

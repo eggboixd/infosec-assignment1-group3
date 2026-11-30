@@ -11,19 +11,24 @@ import (
 // body sent to them could make Gin spool up to MaxBodyBytes to disk.
 const formBodyBytes = 64 << 10
 
-// uploadPath is the only route that accepts the large upload limit.
+// uploadPath is the standard file upload route.
 const uploadPath = "/files"
 
 // maxBodySize rejects requests whose declared body is larger than the limit
 // and caps the body reader at the limit for requests that do not declare a
 // length (chunked uploads). Reading past the cap returns
-// *http.MaxBytesError. POST /files gets uploadLimit; everything else gets
-// formBodyBytes (or uploadLimit, if that is smaller).
-func maxBodySize(uploadLimit int64) gin.HandlerFunc {
+// *http.MaxBytesError. POST /files gets uploadLimit; selected routes can get
+// a bodyLimits override. All other routes get formBodyBytes, and every limit
+// is bounded by uploadLimit.
+func maxBodySize(uploadLimit int64, bodyLimits map[string]int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		limit := min(uploadLimit, formBodyBytes)
 		if c.Request.Method == http.MethodPost && c.FullPath() == uploadPath {
 			limit = uploadLimit
+		} else if c.Request.Method == http.MethodPost {
+			if routeLimit, ok := bodyLimits[c.FullPath()]; ok {
+				limit = min(uploadLimit, routeLimit)
+			}
 		}
 		if c.Request.ContentLength > limit {
 			c.AbortWithStatus(http.StatusRequestEntityTooLarge)
