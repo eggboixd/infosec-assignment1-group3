@@ -163,8 +163,13 @@ pdfSignSvc := pdfsign.NewService(filesSvc, keySvc)
    That is correct, not an error. The app's verify page is where the registered key is checked.
 7. **Call `SignedAt` "claimed signing time".** It comes from the signer's clock; there is no trusted timestamp.
 8. **Verify page uploads:** read the multipart file and pass its reader to `VerifyUpload`. Don't save it, and don't
-   render the uploaded PDF inline in our origin (downloads stay `Content-Disposition: attachment`). The global body
-   limit `MAX_BODY_BYTES` still applies; `MaxSize` is the PDF limit.
+   render the uploaded PDF inline in our origin (downloads stay `Content-Disposition: attachment`).
+   **Body limit:** `MAX_BODY_BYTES` is *not* the limit here. `maxBodySize` (`internal/web/middleware.go`) gives
+   `POST /files` the large limit and caps every other request at `formBodyBytes` (64 KiB), unless the route has an
+   override in `web.Options.BodyLimits`. `cmd/server/main.go` sets one for `POST /pdf/verify`:
+   `pdfsign.MaxSize + 1 MiB` (the extra MiB covers the multipart boundaries and headers), still capped by
+   `MaxBodyBytes`. It was added by `feature/pdf-signing-ui` (D64). Keep overrides scoped to the routes that need them;
+   don't raise `formBodyBytes`. `MaxSize` (50 MiB) remains the PDF limit, enforced by `VerifyUpload`.
 9. **Never log** passwords, PDF contents or report text that came from the PDF (`SignerName` is user-chosen). Log
    user IDs, file IDs and error values.
 
